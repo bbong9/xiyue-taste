@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from analyzer.accounts import AccountError, AccountStore
+from analyzer.accounts import AccountError, AccountStore, MAX_DEVICES_PER_ACCOUNT
 from analyzer.access import AccessSettings
 from analyzer.ask import AskError
 from analyzer.downloads import DownloadError, Downloads
@@ -140,18 +140,21 @@ def test_accounts_unknown_name_also_runs_scrypt(tmp_path, monkeypatch):
 def test_accounts_disabled_then_enabled_and_password_kicks_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(_Handler, "_is_trusted", lambda self: True)
     accounts, personal = AccountStore(tmp_path), PersonalStore(tmp_path)
-    account, token = _family(accounts)
+    account, token = _family(accounts, device="iPhone")
+    second = accounts.login("家人", PASSWORD, "iPad")["token"]
     with _server(tmp_path, accounts, personal) as port:
         _request(port, "POST", f"/api/accounts/{account}", {"enabled": False})
         assert _request(port, "POST", "/api/account/login", {"name": "家人", "password": PASSWORD}, status=403) == {
             "error": "account_disabled",
         }
-        assert _request(port, "GET", "/api/stats", token=token, status=403) == {"error": "account_disabled"}
-        assert len(accounts.panel_rows()[0]["devices"]) == 1
+        for active_token in (token, second):
+            assert _request(port, "GET", "/api/stats", token=active_token, status=403) == {"error": "account_disabled"}
+        assert len(accounts.panel_rows()[0]["devices"]) == 2
         _request(port, "POST", f"/api/accounts/{account}", {"enabled": True})
-        _request(port, "GET", "/api/stats", token=token)
+        for active_token in (token, second):
+            _request(port, "GET", "/api/stats", token=active_token)
         _request(port, "POST", f"/api/accounts/{account}", {"password": "Another-family-password"})
-        for old in (token,):
+        for old in (token, second):
             assert _request(port, "GET", "/api/stats", token=old, status=401) == {"error": "unauthorized"}
         assert accounts.panel_rows()[0]["devices"] == []
 
@@ -579,27 +582,206 @@ def test_owner_login_name_permissions_devices_and_password(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("owner", [False, True])
-def test_account_new_login_replaces_previous_device(tmp_path, monkeypatch, caplog, owner):
+def test_account_multi_device_coexistence_logout_revoke_and_eviction(tmp_path, monkeypatch, caplog, owner):
     caplog.set_level(logging.INFO, logger="xiyue")
-    monkeypatch.setattr(_Handler, "_is_trusted", lambda self: True)
-    accounts, personal = AccountStore(tmp_path), PersonalStore(tmp_path)
+    clock = _Clock()
+    accounts, personal = AccountStore(tmp_path, clock), PersonalStore(tmp_path, clock)
+    runner, sources, resolver = _stubbed(tmp_path, clock)
+    _add(sources, runner, "A")
     if owner:
         accounts.set_owner_login("账号", PASSWORD)
         account = OWNER
     else:
         account = accounts.create("账号", PASSWORD)["id"]
-    with _server(tmp_path, accounts, personal) as port:
-        a = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "A"})["token"]
-        b = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "B"})["token"]
-        assert _request(port, "GET", "/api/account/me", token=a, status=401) == {"error": "signed_in_elsewhere"}
-        assert _request(port, "GET", "/api/account/me", token=b)["account"]["id"] == account
+
+    with _server(tmp_path, accounts, personal, resolver, sources) as port:
+        # 1. Generic iOS 16+ duplicate names (2x "iPhone", 2x "iPad") + "Mac" all coexist without kicking
+        iphone_a = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "iPhone"}, outside=True)["token"]
+        clock.advance(10)
+        iphone_b = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "iPhone"}, outside=True)["token"]
+        clock.advance(10)
+        ipad_real = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "iPad"}, outside=True)["token"]
+        clock.advance(10)
+        ipad_on_mac = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "iPad"}, outside=True)["token"]
+        clock.advance(10)
+        mac = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "Mac"}, outside=True)["token"]
+
+        for token in (iphone_a, iphone_b, ipad_real, ipad_on_mac, mac):
+            assert _request(port, "GET", "/api/account/me", token=token, outside=True)["account"]["id"] == account
+            _request(port, "GET", "/api/source/capabilities", token=token, outside=True)
+            _request(port, "POST", "/api/source/resolve", _song("kw", "1"), token=token, outside=True)
+            assert _request(port, "GET", "/api/me/preferences", token=token, outside=True)["revision"] == 0
+
+        # Panel lists all 5 active devices with metadata only (no token/tokenHash)
+        monkeypatch.setattr(_Handler, "_is_trusted", lambda self: True)
         rows = _request(port, "GET", "/api/accounts")["accounts"]
         devices = next(row for row in rows if row["id"] == account)["devices"]
-        assert len(devices) == 1 and devices[0]["name"] == "B"
-    assert accounts.lookup(a) == ("replaced", account)
-    assert AccountStore(tmp_path).lookup(a) == ("unknown", None)
-    assert AccountStore(tmp_path).lookup(b) == ("ok", account)
-    assert "replaced=1" in caplog.text and a not in caplog.text and b not in caplog.text
+        assert [d["name"] for d in devices] == ["iPhone", "iPhone", "iPad", "iPad", "Mac"]
+        assert all(set(d) == {"id", "name", "createdAt", "lastSeenAt"} for d in devices)
+        assert all(secret not in json.dumps(rows) for secret in (iphone_a, iphone_b, ipad_real, ipad_on_mac, mac, "tokenHash"))
+
+        # 2. Single-device logout affects only Mac; both iPhones and both iPads remain active
+        assert _request(port, "POST", "/api/account/logout", token=mac, outside=True) == {"ok": True}
+        assert _request(port, "GET", "/api/account/me", token=mac, status=401, outside=True) == {"error": "unauthorized"}
+        for token in (iphone_a, iphone_b, ipad_real, ipad_on_mac):
+            assert _request(port, "GET", "/api/account/me", token=token, outside=True)["account"]["id"] == account
+
+        # 3. Owner on home network revokes one iPad by device_id; other iPad & both iPhones stay active
+        rows = _request(port, "GET", "/api/accounts")["accounts"]
+        ipad_real_id = next(d["id"] for d in next(r for r in rows if r["id"] == account)["devices"] if d["name"] == "iPad")
+        monkeypatch.setattr(_Handler, "_is_trusted", lambda self: False)
+        assert _request(port, "DELETE", f"/api/accounts/{account}/devices/{ipad_real_id}", token=OWNER_TOKEN, outside=True, status=403) == {"error": "home_only"}
+        monkeypatch.setattr(_Handler, "_is_trusted", lambda self: True)
+        assert _request(port, "DELETE", f"/api/accounts/{account}/devices/{ipad_real_id}") == {"ok": True}
+        assert _request(port, "GET", "/api/account/me", token=ipad_real, status=401, outside=True) == {"error": "unauthorized"}
+        for token in (iphone_a, iphone_b, ipad_on_mac):
+            assert _request(port, "GET", "/api/account/me", token=token, outside=True)["account"]["id"] == account
+
+        # 4. Exceeding MAX_DEVICES_PER_ACCOUNT (10) evicts only the least-recently-active device into signed_in_elsewhere
+        active = [("iPhone-A", iphone_a), ("iPhone-B", iphone_b), ("iPad-Mac", ipad_on_mac)]
+        for idx in range(MAX_DEVICES_PER_ACCOUNT - len(active)):
+            clock.advance(10)
+            name = f"Dev-{idx}"
+            tok = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": name}, outside=True)["token"]
+            active.append((name, tok))
+        assert len(active) == MAX_DEVICES_PER_ACCOUNT
+        # Touch iPhone-A so iPhone-B becomes the least recently active device
+        clock.advance(10)
+        _request(port, "GET", "/api/account/me", token=iphone_a, outside=True)
+        clock.advance(10)
+        eleventh = _request(port, "POST", "/api/account/login", {"name": "账号", "password": PASSWORD, "device": "iPad"}, outside=True)["token"]
+        evicted_token = iphone_b
+        assert _request(port, "GET", "/api/account/me", token=evicted_token, status=401, outside=True) == {"error": "signed_in_elsewhere"}
+        for name, tok in [active[0], *active[2:], ("iPad-Overflow", eleventh)]:
+            assert _request(port, "GET", "/api/account/me", token=tok, outside=True)["account"]["id"] == account, name
+
+        # 5. Password change invalidates all remaining active devices
+        if owner:
+            _request(port, "POST", "/api/accounts/owner", {"name": "账号", "password": "New-strong-password"})
+        else:
+            _request(port, "POST", f"/api/accounts/{account}", {"password": "New-strong-password"})
+        for tok in (iphone_a, ipad_on_mac, eleventh, evicted_token):
+            assert _request(port, "GET", "/api/account/me", token=tok, status=401, outside=True) == {"error": "unauthorized"}
+
+    assert AccountStore(tmp_path, clock).lookup(eleventh) == ("unknown", None)
+    assert all(secret not in caplog.text for secret in (iphone_a, iphone_b, ipad_real, ipad_on_mac, mac, eleventh, PASSWORD))
+
+
+def test_personal_preferences_http_conflicts_limits_isolation_and_account_me(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="xiyue")
+    clock = _Clock()
+    monkeypatch.setattr(_Handler, "_is_trusted", lambda self: True)
+    accounts, personal = AccountStore(tmp_path, clock), PersonalStore(tmp_path, clock)
+    account, token = _family(accounts, "主测用户", "iPhone")
+    other_id, other = _family(accounts, "隔离用户", "iPad")
+    secret_marker = "encrypted-source-snapshot-secret-marker"
+    doc_v1 = {
+        "theme": "dark",
+        "rankSources": ["source-a", "source-b"],
+        "encryptedSnapshot": {"cipher": secret_marker, "v": 1},
+    }
+    doc_v2 = {**doc_v1, "theme": "light"}
+
+    with _server(tmp_path, accounts, personal) as port:
+        # Unauthenticated rejected
+        monkeypatch.setattr(_Handler, "_is_trusted", lambda self: False)
+        _request(port, "GET", "/api/me/preferences", outside=True, status=401)
+        _request(port, "POST", "/api/me/preferences", {"baseRevision": 0, "document": {}}, outside=True, status=401)
+        monkeypatch.setattr(_Handler, "_is_trusted", lambda self: True)
+
+        # Initial revision == 0 & /api/account/me includes preferences metadata alongside legacy fields
+        assert _request(port, "GET", "/api/me/preferences", token=token) == {
+            "revision": 0, "updatedAt": None, "document": None,
+        }
+        me0 = _request(port, "GET", "/api/account/me", token=token)
+        assert {"account", "limits", "today", "listening", "collections", "preferences"} <= set(me0)
+        assert me0["preferences"] == {"revision": 0, "updatedAt": None}
+
+        # Save revision 0 -> 1
+        clock.advance(50)
+        saved1 = _request(port, "POST", "/api/me/preferences", {"baseRevision": 0, "document": doc_v1}, token)
+        assert saved1 == {"revision": 1, "updatedAt": int(clock())}
+        assert _request(port, "GET", "/api/me/preferences", token=token) == {**saved1, "document": doc_v1}
+        assert _request(port, "GET", "/api/account/me", token=token)["preferences"] == saved1
+
+        # Panel status lastSyncAt includes preferences.updatedAt
+        rows = _request(port, "GET", "/api/accounts")["accounts"]
+        fam_row = next(r for r in rows if r["id"] == account)
+        assert fam_row["lastSyncAt"] == saved1["updatedAt"]
+        assert fam_row["preferences"] == saved1
+
+        # Stale baseRevision -> 409 conflict
+        assert _request(port, "POST", "/api/me/preferences", {"baseRevision": 0, "document": doc_v2}, token, status=409) == {
+            "error": "conflict", **saved1,
+        }
+
+        # Invalid body -> 400 bad_request
+        for bad in (
+            {"baseRevision": -1, "document": {}},
+            {"baseRevision": True, "document": {}},
+            {"baseRevision": "1", "document": {}},
+            {"baseRevision": 1, "document": []},
+            {"baseRevision": 1, "document": None},
+        ):
+            assert _request(port, "POST", "/api/me/preferences", bad, token, status=400) == {"error": "bad_request"}
+
+        # Save revision 1 -> 2
+        clock.advance(25)
+        saved2 = _request(port, "POST", "/api/me/preferences", {"baseRevision": 1, "document": doc_v2}, token)
+        assert saved2 == {"revision": 2, "updatedAt": int(clock())}
+        assert _request(port, "GET", "/api/me/preferences", token=token) == {**saved2, "document": doc_v2}
+
+        # > 4 MiB rejected with 413 too_large (both HTTP Content-Length guard and PersonalStore guard)
+        status, _, data = _call(
+            port, "POST", "/api/me/preferences", {},
+            {**_signed(token), "Content-Length": str(4 * 1024 * 1024 + 1)},
+        )
+        assert status == 413 and json.loads(data) == {"error": "too_large"}
+        with pytest.raises(PersonalError) as error:
+            personal.save_preferences(account, {"baseRevision": 2, "document": {"blob": "x" * (4 * 1024 * 1024)}})
+        assert (error.value.code, error.value.status) == ("too_large", 413)
+
+        # Cross-account isolation
+        assert _request(port, "GET", "/api/me/preferences", token=other) == {
+            "revision": 0, "updatedAt": None, "document": None,
+        }
+        assert _request(port, "GET", "/api/account/me", token=other)["preferences"] == {
+            "revision": 0, "updatedAt": None,
+        }
+
+        # Concurrent optimistic lock on other account
+        def race(_):
+            try:
+                return personal.save_preferences(other_id, {"baseRevision": 0, "document": {"ok": True}})
+            except PersonalError as err:
+                return err.code
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            race_results = list(pool.map(race, range(4)))
+        assert race_results.count("conflict") == 3
+        assert personal.preferences(other_id)["revision"] == 1
+
+        # Corrupted preferences.json falls back cleanly without breaking /api/account/me
+        other_pref = tmp_path / "accounts" / other_id / "preferences.json"
+        for broken in (b"{broken-json", b'{"revision": "bad"}'):
+            other_pref.write_bytes(broken)
+            assert _request(port, "GET", "/api/me/preferences", token=other) == {
+                "revision": 0, "updatedAt": None, "document": None,
+            }
+            assert _request(port, "GET", "/api/account/me", token=other)["preferences"] == {
+                "revision": 0, "updatedAt": None,
+            }
+        assert f"PERSONAL-PREFERENCES unreadable account={other_id}" in caplog.text
+        assert _request(port, "POST", "/api/me/preferences", {"baseRevision": 0, "document": {"recovered": True}}, token=other)["revision"] == 1
+
+        # Private permissions 0600 & deletion with account
+        pref_path = tmp_path / "accounts" / account / "preferences.json"
+        assert stat.S_IMODE(pref_path.stat().st_mode) == 0o600
+        _request(port, "DELETE", f"/api/accounts/{account}")
+        assert not pref_path.exists()
+        assert personal.preferences(account) == {"revision": 0, "updatedAt": None, "document": None}
+
+    assert secret_marker not in caplog.text and token not in caplog.text
 
 
 def test_owner_device_logout_and_revoke_are_not_replacements(tmp_path, monkeypatch):
@@ -627,7 +809,9 @@ def test_owner_record_does_not_use_a_family_slot_and_legacy_devices_still_load(t
     # Existing card-47 indexes may contain up to ten devices for an account.
     device = saved["devices"][0]
     saved["devices"].extend({
-        **device, "id": f"{number:016x}", "tokenHash": hashlib.sha256(f"legacy-{number}".encode()).hexdigest(),
+        **device, "id": f"{number:016x}", "name": f"旧设备{number}",
+        "tokenHash": hashlib.sha256(f"legacy-{number}".encode()).hexdigest(),
+        "createdAt": device["createdAt"] + number, "lastSeenAt": device["lastSeenAt"] + number,
     } for number in range(1, 10))
     path.write_text(json.dumps(saved))
     reopened = AccountStore(tmp_path)
@@ -637,8 +821,9 @@ def test_owner_record_does_not_use_a_family_slot_and_legacy_devices_still_load(t
     with pytest.raises(AccountError) as error:
         reopened.create("超额", PASSWORD)
     assert (error.value.code, error.value.status) == ("too_many_accounts", 409)
-    reopened.login("我的账号", PASSWORD)
-    assert len(reopened.owner_panel()["devices"]) == 1
+    # Logging in an 11th distinct device keeps 10 devices and evicts only the oldest one.
+    reopened.login("我的账号", PASSWORD, "最新设备")
+    assert len(reopened.owner_panel()["devices"]) == 10
     assert reopened.lookup(token) == ("replaced", OWNER)
     with pytest.raises(AccountError, match="bad_request"):
         reopened.set_enabled(OWNER, False)
@@ -647,13 +832,19 @@ def test_owner_record_does_not_use_a_family_slot_and_legacy_devices_still_load(t
 
 
 def test_replacement_memory_is_bounded_and_deleted_with_account(tmp_path):
-    accounts = AccountStore(tmp_path)
+    clock = _Clock()
+    accounts = AccountStore(tmp_path, clock)
     account = accounts.create("家人", PASSWORD)["id"]
-    # Seed a full in-memory table, then exercise the real replacement and eviction.
+    # Seed a full in-memory table, then fill 10 devices and trigger real overflow eviction.
     for number in range(200):
         accounts._replaced[hashlib.sha256(f"old-{number}".encode()).hexdigest()] = account
-    token = accounts.login("家人", PASSWORD)["token"]
-    accounts.login("家人", PASSWORD)
+    tokens = []
+    for number in range(MAX_DEVICES_PER_ACCOUNT):
+        clock.advance(1)
+        tokens.append(accounts.login("家人", PASSWORD, f"设备{number}")["token"])
+    clock.advance(1)
+    accounts.login("家人", PASSWORD, "溢出设备")
+    token = tokens[0]
     assert len(accounts._replaced) == 200
     assert accounts.lookup("old-0") == ("unknown", None)
     assert accounts.lookup("old-1") == ("replaced", account)

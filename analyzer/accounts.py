@@ -14,6 +14,7 @@ from .log import LOGGER
 from .sources import write_private
 
 ACCOUNT_ID = re.compile(r"[0-9a-f]{16}")
+MAX_DEVICES_PER_ACCOUNT = 10
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _PARAMETERS = {"n": 16384, "r": 8, "p": 1}
@@ -93,7 +94,7 @@ def _valid_index(saved):
             counts[row["account"]] += 1
             devices.add(row["id"])
             tokens.add(row["tokenHash"])
-        return all(count <= 10 for count in counts.values())
+        return all(count <= MAX_DEVICES_PER_ACCOUNT for count in counts.values())
     except (KeyError, TypeError, AccountError):
         return False
 
@@ -161,7 +162,7 @@ class AccountStore:
                 row = {"id": "owner", "enabled": True, "createdAt": int(self._clock())}
                 self._accounts.append(row)
             row.update(name=name, password=_password_record(password), failures=0, lockedUntil=None)
-            self._devices = [device for device in self._devices if device["account"] != "owner"]
+            self._clear_account_sessions("owner")
             self._save()
         LOGGER.info("ACCOUNT-CHANGE action=owner-login account=owner")
 
@@ -209,14 +210,19 @@ class AccountStore:
                         "createdAt": now, "lastSeenAt": now,
                     }
                     own = [item for item in self._devices if item["account"] == account_id]
-                    for old in own:
-                        self._replaced[old["tokenHash"]] = account_id
-                    while len(self._replaced) > 200:
-                        self._replaced.popitem(last=False)
-                    self._devices = [item for item in self._devices if item["account"] != account_id]
+                    evicted = []
+                    if len(own) >= MAX_DEVICES_PER_ACCOUNT:
+                        overflow = len(own) - (MAX_DEVICES_PER_ACCOUNT - 1)
+                        evicted = sorted(own, key=lambda item: (item["lastSeenAt"], item["createdAt"]))[:overflow]
+                        for old in evicted:
+                            self._replaced[old["tokenHash"]] = account_id
+                        while len(self._replaced) > 200:
+                            self._replaced.popitem(last=False)
+                        evicted_ids = {item["id"] for item in evicted}
+                        self._devices = [item for item in self._devices if item["id"] not in evicted_ids]
                     self._devices.append(device)
                     self._save()
-                    LOGGER.info("ACCOUNT-LOGIN ok account=%s device=%s replaced=%s", account_id, device["id"], len(own))
+                    LOGGER.info("ACCOUNT-LOGIN ok account=%s device=%s replaced=%s", account_id, device["id"], len(evicted))
                     return {"token": token, "account": {"id": account_id, "name": row["name"]}}
             LOGGER.info("ACCOUNT-LOGIN fail reason=%s account=%s", reason, account_id)
             raise AccountError(code, status)
@@ -244,12 +250,17 @@ class AccountStore:
             self._save()
         LOGGER.info("ACCOUNT-CHANGE action=logout account=%s", device["account"])
 
+    def _clear_account_sessions(self, account_id):
+        self._devices = [device for device in self._devices if device["account"] != account_id]
+        for hashed in [key for key, value in self._replaced.items() if value == account_id]:
+            del self._replaced[hashed]
+
     def set_password(self, account_id, password):
         password = _password(password)
         with self._lock:
             row = self._find(account_id)
             row.update(password=_password_record(password), failures=0, lockedUntil=None)
-            self._devices = [device for device in self._devices if device["account"] != account_id]
+            self._clear_account_sessions(account_id)
             self._save()
         LOGGER.info("ACCOUNT-CHANGE action=password account=%s", account_id)
 
@@ -266,9 +277,7 @@ class AccountStore:
             raise AccountError("bad_request")
         with self._lock:
             self._accounts.remove(self._find(account_id))
-            self._devices = [device for device in self._devices if device["account"] != account_id]
-            for hashed in [key for key, value in self._replaced.items() if value == account_id]:
-                del self._replaced[hashed]
+            self._clear_account_sessions(account_id)
             self._save()
         LOGGER.info("ACCOUNT-CHANGE action=delete account=%s", account_id)
 

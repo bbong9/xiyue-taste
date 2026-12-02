@@ -380,6 +380,7 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             "today": {kind: today.get(kind, 0) for kind in ("download", "play", "ask")},
             "listening": self._personal.listening_status(account),
             "collections": {key: value for key, value in self._personal.collections(account).items() if key in ("revision", "updatedAt")},
+            "preferences": {key: value for key, value in self._personal.preferences(account).items() if key in ("revision", "updatedAt")},
         }
 
     def _get_account(self, url):
@@ -393,6 +394,8 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             ))
         elif url.path == "/api/me/collections":
             self._send_json(self._personal.collections(account))
+        elif url.path == "/api/me/preferences":
+            self._send_json(self._personal.preferences(account))
         elif url.path == "/api/accounts" and self._home_only():
             rows = [{"id": OWNER, "name": "主账户（我）", "owner": True, **self._accounts.owner_panel()}, *self._accounts.panel_rows()]
             for row in rows:
@@ -415,13 +418,16 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                 else:
                     self._accounts.logout(self.headers["Authorization"][7:])
                     self._send_json({"ok": True})
-            elif path in ("/api/me/listening", "/api/me/collections"):
-                body = self._read_json((2 if path.endswith("/listening") else 6) * 1024 * 1024)
+            elif path in ("/api/me/listening", "/api/me/collections", "/api/me/preferences"):
+                limit = 2 if path.endswith("/listening") else (4 if path.endswith("/preferences") else 6)
+                body = self._read_json(limit * 1024 * 1024)
                 if body is not None:
-                    result = (
-                        self._personal.append(self._account(), body.get("events")) if path.endswith("/listening")
-                        else self._personal.save_collections(self._account(), body)
-                    )
+                    if path.endswith("/listening"):
+                        result = self._personal.append(self._account(), body.get("events"))
+                    elif path.endswith("/preferences"):
+                        result = self._personal.save_preferences(self._account(), body)
+                    else:
+                        result = self._personal.save_collections(self._account(), body)
                     self._send_json(result)
             elif path == "/api/accounts" or _ACCOUNT_ITEM.fullmatch(path):
                 if not self._home_only():

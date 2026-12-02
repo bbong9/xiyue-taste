@@ -167,20 +167,68 @@ class PersonalStore:
         with self._account_lock(account):
             return self._collections(account)
 
+    def _preferences(self, account):
+        path = self._root / account / "preferences.json"
+        if not path.exists():
+            return {"revision": 0, "updatedAt": None, "document": None}
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(saved, dict)
+                or type(saved.get("revision")) is not int
+                or saved["revision"] < 0
+                or "updatedAt" not in saved
+                or "document" not in saved
+            ):
+                raise ValueError("invalid preferences")
+        except (OSError, ValueError):
+            LOGGER.warning("PERSONAL-PREFERENCES unreadable account=%s", account)
+            return {"revision": 0, "updatedAt": None, "document": None}
+        return saved
+
+    def preferences(self, account):
+        with self._account_lock(account):
+            return self._preferences(account)
+
     def panel_status(self, account):
         with self._account_lock(account):
             index = self._index(account)
             collections = self._collections(account)
-            last_sync = collections["updatedAt"]
+            preferences = self._preferences(account)
+            timestamps = [value for value in (collections["updatedAt"], preferences["updatedAt"]) if value is not None]
             if index["positions"]:
                 with (self._root / account / "listening.jsonl").open("rb") as file:
                     file.seek(index["positions"][-1][1])
-                    last_sync = max(last_sync or 0, json.loads(file.readline())["at"])
+                    timestamps.append(json.loads(file.readline())["at"])
+            last_sync = max(timestamps) if timestamps else None
             return {
                 "listening": {"total": len(index["positions"]), "lastSeq": index["lastSeq"]},
                 "collections": {key: collections[key] for key in ("revision", "updatedAt", "summary")},
+                "preferences": {key: preferences[key] for key in ("revision", "updatedAt")},
                 "lastSyncAt": last_sync,
             }
+
+    def save_preferences(self, account, body):
+        revision, document = body.get("baseRevision"), body.get("document")
+        if type(revision) is not int or revision < 0 or not isinstance(document, dict):
+            raise PersonalError("bad_request")
+        size = len(_encode(body))
+        if size > 4 * 1024 * 1024:
+            raise PersonalError("too_large", 413)
+        with self._account_lock(account):
+            current = self._preferences(account)
+            if current["revision"] != revision:
+                LOGGER.info(
+                    "PERSONAL-PREFERENCES conflict account=%s base=%s current=%s",
+                    account, revision, current["revision"],
+                )
+                raise PersonalError("conflict", 409, revision=current["revision"], updatedAt=current["updatedAt"])
+            result = {"revision": revision + 1, "updatedAt": int(self._clock())}
+            write_private(self._directory(account) / "preferences.json", _encode({
+                **result, "document": document,
+            }))
+        LOGGER.info("PERSONAL-PREFERENCES account=%s revision=%s bytes=%s", account, result["revision"], size)
+        return result
 
     def save_collections(self, account, body):
         revision, document, summary = body.get("baseRevision"), body.get("document"), body.get("summary")
