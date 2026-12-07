@@ -1742,3 +1742,613 @@ process.stdout.write(JSON.stringify(row))
     assert "有新版本" in texts and row["updateMessage"] in texts
     assert {"更新", "换文件", "退回上一版", "备注"}.issubset(texts)
     assert any("检查过，已是最新" in text for text in texts)
+
+
+class _StatusMediaServer:
+    """Local 127.0.0.1 HTTP server returning controllable media status codes per path."""
+
+    def __init__(self, handler_fn):
+        self._handler_fn = handler_fn
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, headers, body = parent._handler_fn(self.path, {k.lower(): v for k, v in self.headers.items()})
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def url(self, path):
+        return f"{self.base}{path}"
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _closed_local_port():
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _resolve_tx_ticket(resolver, songmid, *, quality="master", exact=False, available=None):
+    song = _song("tx", songmid, quality=quality, exact=exact)
+    if available is not None:
+        song["musicInfo"]["_types"] = {tier: {} for tier in available}
+    answer = resolver.resolve(song, OWNER)
+    assert answer["transport"] == "relay"
+    return answer["quality"], answer["path"].removeprefix("/api/source/stream/")
+
+
+def test_bad_stream_evicts_cache_and_skips_bad_tier_on_same_song(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    statuses = {"/tx/evict-1/atmos_plus.flac": 403}
+
+    def media(path, _headers):
+        code = statuses.get(path, 200)
+        if code != 200:
+            return code, {}, b"denied"
+        return 200, {"Content-Type": "audio/flac"}, b"fLaC" + b"\x00" * 16
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+
+        quality, ticket = _resolve_tx_ticket(resolver, "evict-1", quality="master", exact=False)
+        assert quality == "atmos_plus"
+        assert ("tx", "evict-1", "atmos_plus") in resolver._urls
+        assert ("tx", "evict-1", "master", False) in resolver._landings
+
+        with pytest.raises(ResolveError) as exc:
+            resolver.open_stream(ticket, "")
+        assert exc.value.code == "upstream_failed" and exc.value.status == 502
+
+        with pytest.raises(ResolveError) as re_exc:
+            resolver.open_stream(ticket, "")
+        assert re_exc.value.code == "not_found" and re_exc.value.status == 404
+        assert ("tx", "evict-1", "atmos_plus") not in resolver._urls
+        assert ("tx", "evict-1", "master", False) not in resolver._landings
+
+        runner.calls.clear()
+        next_quality, next_ticket = _resolve_tx_ticket(resolver, "evict-1", quality="master", exact=False)
+        assert next_quality == "flac"
+        assert [tier for _, _, tier in runner.calls] == ["flac"]
+        stream = resolver.open_stream(next_ticket, "")
+        try:
+            assert stream.status == 200
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_exact_resolve_ignores_per_track_bad_tier_and_cooldown(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    attempt = {"count": 0}
+
+    def media(_path, _headers):
+        attempt["count"] += 1
+        if attempt["count"] <= 3:
+            return 403, {}, b"denied"
+        return 200, {"Content-Type": "audio/flac"}, b"fLaC" + b"\x00" * 16
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+        for idx in range(3):
+            _, ticket = _resolve_tx_ticket(resolver, f"exact-{idx}", quality="master", exact=False)
+            with pytest.raises(ResolveError) as exc:
+                resolver.open_stream(ticket, "")
+            assert exc.value.status == 502
+
+        runner.calls.clear()
+        quality, ticket = _resolve_tx_ticket(resolver, "exact-0", quality="atmos_plus", exact=True)
+        assert quality == "atmos_plus"
+        assert [tier for _, _, tier in runner.calls] == ["atmos_plus"]
+        stream = resolver.open_stream(ticket, "")
+        try:
+            assert stream.status == 200
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_transient_500_and_connection_error_evict_without_blacklisting_tier(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    source_id = _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    server = _StatusMediaServer(lambda _path, _headers: (500, {}, b"oops"))
+    dead_port = _closed_local_port()
+    try:
+        runner.answer = lambda name, platform, tier, info: (
+            f"http://127.0.0.1:{dead_port}/{platform}/{info['songmid']}/{tier}.flac"
+            if info["songmid"] == "dead-conn"
+            else server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+        )
+
+        quality, ticket = _resolve_tx_ticket(resolver, "transient-500", quality="master", exact=False)
+        assert quality == "atmos_plus"
+        with pytest.raises(ResolveError) as exc:
+            resolver.open_stream(ticket, "")
+        assert exc.value.status == 502
+        with pytest.raises(ResolveError) as re_exc:
+            resolver.open_stream(ticket, "")
+        assert re_exc.value.status == 404
+        assert ("tx", "transient-500", "atmos_plus") not in resolver._urls
+        assert (source_id, "tx", "transient-500", "atmos_plus") not in resolver._bad_song_tiers
+        assert (source_id, "tx", "atmos_plus") not in resolver._tier_health
+
+        runner.calls.clear()
+        retry_quality, _ = _resolve_tx_ticket(resolver, "transient-500", quality="master", exact=False)
+        assert retry_quality == "atmos_plus"
+        assert [tier for _, _, tier in runner.calls] == ["atmos_plus"]
+
+        dead_quality, dead_ticket = _resolve_tx_ticket(resolver, "dead-conn", quality="master", exact=False)
+        assert dead_quality == "atmos_plus"
+        with pytest.raises(ResolveError) as dead_exc:
+            resolver.open_stream(dead_ticket, "")
+        assert dead_exc.value.status == 502
+        assert ("tx", "dead-conn", "atmos_plus") not in resolver._urls
+        assert (source_id, "tx", "dead-conn", "atmos_plus") not in resolver._bad_song_tiers
+        assert (source_id, "tx", "atmos_plus") not in resolver._tier_health
+    finally:
+        server.close()
+
+
+def test_tier_cooldown_after_three_bad_streams_auto_recovers_and_resets_on_200_206(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    mode = {"code": 403}
+
+    def media(_path, headers):
+        code = mode["code"]
+        if code in (403, 404, 410):
+            return code, {}, b"bad"
+        if "range" in headers:
+            return 206, {"Content-Type": "audio/flac", "Content-Range": "bytes 0-3/8"}, b"fLaC"
+        return 200, {"Content-Type": "audio/flac"}, b"fLaC\x00\x00\x00\x00"
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+
+        for idx in range(3):
+            quality, ticket = _resolve_tx_ticket(resolver, f"cool-{idx}", quality="master", exact=False)
+            assert quality == "atmos_plus"
+            with pytest.raises(ResolveError) as exc:
+                resolver.open_stream(ticket, "")
+            assert exc.value.status == 502
+
+        runner.calls.clear()
+        used_before, _ = _today(resolver)
+        fourth_quality, _ = _resolve_tx_ticket(resolver, "cool-3", quality="master", exact=False)
+        used_after, _ = _today(resolver)
+        assert fourth_quality == "flac"
+        assert [tier for _, _, tier in runner.calls] == ["flac"]
+        assert used_after - used_before == 1
+
+        clock.advance(COOLDOWN_SECONDS + 1)
+        mode["code"] = 200
+        runner.calls.clear()
+        recovered_quality, recovered_ticket = _resolve_tx_ticket(resolver, "cool-4", quality="master", exact=False)
+        assert recovered_quality == "atmos_plus"
+        assert [tier for _, _, tier in runner.calls] == ["atmos_plus"]
+        stream = resolver.open_stream(recovered_ticket, "")
+        try:
+            assert stream.status == 200
+        finally:
+            stream.close()
+
+        # Two 403s followed by a 200/206 resets the streak so two more 403s do not trigger cooldown.
+        mode["code"] = 403
+        for idx in range(2):
+            _, ticket = _resolve_tx_ticket(resolver, f"reset-a-{idx}", quality="master", exact=False)
+            with pytest.raises(ResolveError):
+                resolver.open_stream(ticket, "")
+        mode["code"] = 206
+        _, ok_ticket = _resolve_tx_ticket(resolver, "reset-ok", quality="master", exact=False)
+        ok_stream = resolver.open_stream(ok_ticket, "bytes=0-3")
+        try:
+            assert ok_stream.status == 206
+        finally:
+            ok_stream.close()
+
+        mode["code"] = 403
+        for idx in range(2):
+            _, ticket = _resolve_tx_ticket(resolver, f"reset-b-{idx}", quality="master", exact=False)
+            with pytest.raises(ResolveError):
+                resolver.open_stream(ticket, "")
+        runner.calls.clear()
+        still_quality, _ = _resolve_tx_ticket(resolver, "reset-still", quality="master", exact=False)
+        assert still_quality == "atmos_plus"
+    finally:
+        server.close()
+
+
+def test_128k_never_cools_and_sole_remaining_cooled_tier_still_attempts(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("128k", "atmos_plus")})
+    server = _StatusMediaServer(lambda _path, _headers: (403, {}, b"denied"))
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.mp3")
+
+        # 128k never cools down even after 4 bad streams.
+        for idx in range(4):
+            q128, t128 = _resolve_tx_ticket(resolver, f"floor-{idx}", quality="128k", exact=False)
+            assert q128 == "128k"
+            with pytest.raises(ResolveError):
+                resolver.open_stream(t128, "")
+        runner.calls.clear()
+        q128_next, _ = _resolve_tx_ticket(resolver, "floor-next", quality="128k", exact=False)
+        assert q128_next == "128k"
+        assert [tier for _, _, tier in runner.calls] == ["128k"]
+
+        # Cool down atmos_plus across 3 tracks, then request a track whose only available tier is atmos_plus.
+        for idx in range(3):
+            _, ticket = _resolve_tx_ticket(resolver, f"sole-cool-{idx}", quality="master", exact=False)
+            with pytest.raises(ResolveError):
+                resolver.open_stream(ticket, "")
+        runner.calls.clear()
+        sole_quality, _ = _resolve_tx_ticket(
+            resolver, "sole-only", quality="master", exact=False, available=("atmos_plus",),
+        )
+        assert sole_quality == "atmos_plus"
+        assert [tier for _, _, tier in runner.calls] == ["atmos_plus"]
+    finally:
+        server.close()
+
+
+def test_bad_stream_evict_and_cooldown_logs_are_sanitized(tmp_path, logged):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    source_id = _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    secret_path = "/secret-path-token/audio-secret-999.flac"
+    server = _StatusMediaServer(lambda _path, _headers: (410, {}, b"gone"))
+    tickets = []
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(secret_path)
+        for idx in range(3):
+            _, ticket = _resolve_tx_ticket(resolver, f"log-{idx}", quality="master", exact=False)
+            tickets.append(ticket)
+            with pytest.raises(ResolveError):
+                resolver.open_stream(ticket, "")
+    finally:
+        server.close()
+
+    evict_lines = [line for line in logged if "SOURCE-STREAM-EVICT" in line]
+    cooldown_lines = [line for line in logged if "SOURCE-TIER-COOLDOWN" in line]
+    assert len(evict_lines) == 3
+    assert len(cooldown_lines) == 1
+    assert f"source={source_id}" in evict_lines[0]
+    assert "platform=tx" in evict_lines[0]
+    assert "tier=atmos_plus" in evict_lines[0]
+    assert "status=410" in evict_lines[0]
+    assert f"source={source_id}" in cooldown_lines[0]
+    assert "platform=tx" in cooldown_lines[0]
+    assert "tier=atmos_plus" in cooldown_lines[0]
+    assert "minutes=10" in cooldown_lines[0]
+    for line in evict_lines + cooldown_lines:
+        assert server.base not in line
+        assert secret_path not in line
+        assert "musicUrl" not in line
+        for ticket in tickets:
+            assert ticket not in line
+
+
+def test_same_song_128k_and_sole_tier_403_triggers_fallback_refresh_without_404(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("128k",)})
+    mode = {"128k": "/bad/128k", "atmos_plus": "/bad/atmos_plus"}
+
+    def media(path, _headers):
+        if path.startswith("/bad/"):
+            return 403, {}, b"denied"
+        return 200, {"Content-Type": "audio/mpeg"}, b"\xff\xfb\x90\x00" + b"\x00" * 16
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: (
+            RunnerError("bad_address")
+            if mode[tier] == "fail_refresh"
+            else server.url(mode[tier])
+        )
+
+        # Case A: single source supporting only 128k fails with 403 -> within 10 minutes retries via fallback refresh.
+        q_bad, t_bad = _resolve_tx_ticket(resolver, "only-128k", quality="128k", exact=False)
+        assert q_bad == "128k"
+        with pytest.raises(ResolveError) as exc:
+            resolver.open_stream(t_bad, "")
+        assert exc.value.status == 502
+
+        # When fallback refresh call fails, returns 502 resolve_failed (never 404 unsupported_quality).
+        mode["128k"] = "fail_refresh"
+        runner.calls.clear()
+        with pytest.raises(ResolveError) as retry_err:
+            resolver.resolve(_song("tx", "only-128k", quality="128k", exact=False), OWNER)
+        assert retry_err.value.code == "resolve_failed" and retry_err.value.status == 502
+        assert runner.calls == [("s1", "tx", "128k")]
+
+        # When upstream recovers, fallback refresh returns fresh playable link within TTL.
+        mode["128k"] = "/ok/128k"
+        runner.calls.clear()
+        q_ok, t_ok = _resolve_tx_ticket(resolver, "only-128k", quality="128k", exact=False)
+        assert q_ok == "128k"
+        assert runner.calls == [("s1", "tx", "128k")]
+        stream = resolver.open_stream(t_ok, "")
+        try:
+            assert stream.status == 200
+        finally:
+            stream.close()
+
+        # Case B: single-track sole available tier atmos_plus fails 403 -> retry triggers fallback refresh.
+        (tmp_path / "sole").mkdir(exist_ok=True)
+        runner_b, store_b, resolver_b = _stubbed(tmp_path / "sole", clock=clock)
+        runner_b.answer = runner.answer
+        _add(store_b, runner_b, "s2", {"tx": ("128k", "atmos_plus")})
+        q_sole, t_sole = _resolve_tx_ticket(
+            resolver_b, "sole-atmos", quality="master", exact=False, available=("atmos_plus",),
+        )
+        assert q_sole == "atmos_plus"
+        with pytest.raises(ResolveError) as exc2:
+            resolver_b.open_stream(t_sole, "")
+        assert exc2.value.status == 502
+
+        mode["atmos_plus"] = "fail_refresh"
+        runner_b.calls.clear()
+        with pytest.raises(ResolveError) as sole_retry_err:
+            _resolve_tx_ticket(resolver_b, "sole-atmos", quality="master", exact=False, available=("atmos_plus",))
+        assert sole_retry_err.value.code == "resolve_failed" and sole_retry_err.value.status == 502
+        assert runner_b.calls == [("s2", "tx", "atmos_plus")]
+
+        mode["atmos_plus"] = "/ok/atmos_plus"
+        runner_b.calls.clear()
+        q_sole_ok, t_sole_ok = _resolve_tx_ticket(
+            resolver_b, "sole-atmos", quality="master", exact=False, available=("atmos_plus",),
+        )
+        assert q_sole_ok == "atmos_plus"
+        assert runner_b.calls == [("s2", "tx", "atmos_plus")]
+        stream2 = resolver_b.open_stream(t_sole_ok, "")
+        try:
+            assert stream2.status == 200
+        finally:
+            stream2.close()
+    finally:
+        server.close()
+
+
+def test_multi_source_128k_bad_tier_still_prefers_backup_source(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    s1 = _add(store, runner, "s1", {"tx": ("128k",)})
+    s2 = _add(store, runner, "s2", {"tx": ("128k",)})
+
+    def media(path, _headers):
+        if path.startswith("/s1/"):
+            return 403, {}, b"denied"
+        return 200, {"Content-Type": "audio/mpeg"}, b"\xff\xfb\x90\x00" + b"\x00" * 16
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{name}/{info['songmid']}.mp3")
+        first = resolver.resolve(_song("tx", "dual-128", quality="128k", exact=False), OWNER)
+        assert first["sourceID"] == s1
+        ticket1 = first["path"].removeprefix("/api/source/stream/")
+        with pytest.raises(ResolveError) as exc:
+            resolver.open_stream(ticket1, "")
+        assert exc.value.status == 502
+
+        runner.calls.clear()
+        second = resolver.resolve(_song("tx", "dual-128", quality="128k", exact=False), OWNER)
+        assert second["sourceID"] == s2
+        assert second["quality"] == "128k"
+        assert runner.calls == [("s2", "tx", "128k")]
+        stream = resolver.open_stream(second["path"].removeprefix("/api/source/stream/"), "")
+        try:
+            assert stream.status == 200
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_cooled_high_tier_with_bad_lower_tier_does_not_skip_both(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("flac", "atmos_plus")})
+    bad_paths = {
+        "/tx/warm-0/atmos_plus.flac",
+        "/tx/warm-1/atmos_plus.flac",
+        "/tx/warm-2/atmos_plus.flac",
+        "/tx/combo-1/flac.flac",
+    }
+
+    def media(path, _headers):
+        if path in bad_paths:
+            return 403, {}, b"denied"
+        return 200, {"Content-Type": "audio/flac"}, b"fLaC" + b"\x00" * 16
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+
+        # Cool down atmos_plus across 3 tracks.
+        for idx in range(3):
+            q, t = _resolve_tx_ticket(resolver, f"warm-{idx}", quality="master", exact=False)
+            assert q == "atmos_plus"
+            with pytest.raises(ResolveError):
+                resolver.open_stream(t, "")
+
+        # Mark flac on combo-1 as bad in _bad_song_tiers (without cooling flac).
+        q_low, t_low = _resolve_tx_ticket(
+            resolver, "combo-1", quality="master", exact=False, available=("flac",),
+        )
+        assert q_low == "flac"
+        with pytest.raises(ResolveError):
+            resolver.open_stream(t_low, "")
+
+        # Now on combo-1: atmos_plus is cooled, and the only lower tier flac is in _bad_song_tiers.
+        # _ask_sources must NOT skip both; it must attempt atmos_plus instead of skipping both and 404ing.
+        runner.calls.clear()
+        q_combo, t_combo = _resolve_tx_ticket(resolver, "combo-1", quality="master", exact=False)
+        assert q_combo == "atmos_plus"
+        assert runner.calls == [("s1", "tx", "atmos_plus")]
+        stream = resolver.open_stream(t_combo, "")
+        try:
+            assert stream.status == 200
+        finally:
+            stream.close()
+    finally:
+        server.close()
+
+
+def test_exact_or_nas_cache_writeback_does_not_pollute_ordinary_playback(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    bad_paths = {
+        "/tx/track-bad/atmos_plus.flac",
+        "/tx/cool-w0/atmos_plus.flac",
+        "/tx/cool-w1/atmos_plus.flac",
+        "/tx/cool-w2/atmos_plus.flac",
+    }
+
+    def media(path, _headers):
+        if path in bad_paths:
+            return 403, {}, b"denied"
+        return 200, {"Content-Type": "audio/flac"}, b"fLaC" + b"\x00" * 16
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+
+        # 1. Per-track bad_song_tiers case: exact/NAS writes atmos_plus back into _urls.
+        _, bad_ticket = _resolve_tx_ticket(resolver, "track-bad", quality="master", exact=False)
+        with pytest.raises(ResolveError):
+            resolver.open_stream(bad_ticket, "")
+
+        nas_ans = resolver.resolve_nas(_song("tx", "track-bad", quality="atmos_plus", exact=True), OWNER)
+        assert nas_ans["quality"] == "atmos_plus"
+        assert ("tx", "track-bad", "atmos_plus") in resolver._urls
+
+        # Ordinary resolve(atmos_plus, exact=False) must reject cached bad tier and step down to flac.
+        runner.calls.clear()
+        q_play1, _ = _resolve_tx_ticket(resolver, "track-bad", quality="atmos_plus", exact=False)
+        assert q_play1 == "flac"
+        assert runner.calls == [("s1", "tx", "flac")]
+
+        # If _landings(master, False) still points to atmos_plus, ordinary resolve(master, exact=False) also rejects cache.
+        from analyzer.resolver import _Landing
+        with resolver._lock:
+            resolver._landings[("tx", "track-bad", "master", False)] = _Landing("atmos_plus", clock() + 300)
+        runner.calls.clear()
+        q_play2, _ = _resolve_tx_ticket(resolver, "track-bad", quality="master", exact=False)
+        assert q_play2 == "flac"
+        assert runner.calls == [("s1", "tx", "flac")]
+
+        # Strict exact=True still hits shared cache without extra runner calls.
+        runner.calls.clear()
+        q_exact, _ = _resolve_tx_ticket(resolver, "track-bad", quality="atmos_plus", exact=True)
+        assert q_exact == "atmos_plus"
+        assert runner.calls == []
+
+        # 2. Tier-level _tier_health cooldown case: exact=True writes atmos_plus back while flac is healthy.
+        # track-bad already counted as 1 failure toward atmos_plus cooldown; 2 more 403s trigger cooldown.
+        for idx in range(2):
+            q_w, t_w = _resolve_tx_ticket(resolver, f"cool-w{idx}", quality="master", exact=False)
+            assert q_w == "atmos_plus"
+            with pytest.raises(ResolveError):
+                resolver.open_stream(t_w, "")
+
+        exact_ans = resolver.resolve(_song("tx", "track-cooled", quality="atmos_plus", exact=True), OWNER)
+        assert exact_ans["quality"] == "atmos_plus"
+        assert ("tx", "track-cooled", "atmos_plus") in resolver._urls
+
+        runner.calls.clear()
+        q_cooled_play1, _ = _resolve_tx_ticket(resolver, "track-cooled", quality="atmos_plus", exact=False)
+        assert q_cooled_play1 == "flac"
+        assert runner.calls == [("s1", "tx", "flac")]
+
+        with resolver._lock:
+            resolver._landings[("tx", "track-cooled", "master", False)] = _Landing("atmos_plus", clock() + 300)
+        runner.calls.clear()
+        q_cooled_play2, _ = _resolve_tx_ticket(resolver, "track-cooled", quality="master", exact=False)
+        assert q_cooled_play2 == "flac"
+        assert runner.calls == [("s1", "tx", "flac")]
+
+        runner.calls.clear()
+        q_cooled_exact, _ = _resolve_tx_ticket(resolver, "track-cooled", quality="atmos_plus", exact=True)
+        assert q_cooled_exact == "atmos_plus"
+        assert runner.calls == []
+    finally:
+        server.close()
+
+
+def test_open_stream_200_and_206_clear_per_track_bad_song_tiers(tmp_path):
+    clock = _Clock()
+    runner, store, resolver = _stubbed(tmp_path, clock=clock)
+    source_id = _add(store, runner, "s1", {"tx": ("128k", "320k", "flac", "atmos_plus")})
+    recovered = set()
+
+    def media(path, headers):
+        songmid = path.split("/")[2]
+        if songmid not in recovered:
+            return 403, {}, b"denied"
+        if "range" in headers:
+            return 206, {"Content-Type": "audio/flac", "Content-Range": "bytes 0-3/8"}, b"fLaC"
+        return 200, {"Content-Type": "audio/flac"}, b"fLaC\x00\x00\x00\x00"
+
+    server = _StatusMediaServer(media)
+    try:
+        runner.answer = lambda name, platform, tier, info: server.url(f"/{platform}/{info['songmid']}/{tier}.flac")
+
+        for songmid, range_header, expected_status in [
+            ("heal-200", "", 200),
+            ("heal-206", "bytes=0-3", 206),
+        ]:
+            _, t_bad = _resolve_tx_ticket(resolver, songmid, quality="master", exact=False)
+            with pytest.raises(ResolveError):
+                resolver.open_stream(t_bad, "")
+            assert (source_id, "tx", songmid, "atmos_plus") in resolver._bad_song_tiers
+
+            recovered.add(songmid)
+            _, t_exact = _resolve_tx_ticket(resolver, songmid, quality="atmos_plus", exact=True)
+            stream = resolver.open_stream(t_exact, range_header)
+            try:
+                assert stream.status == expected_status
+            finally:
+                stream.close()
+            assert (source_id, "tx", songmid, "atmos_plus") not in resolver._bad_song_tiers
+
+            # Simulate LRU eviction of _urls/_landings: ordinary resolve still tries atmos_plus cleanly.
+            with resolver._lock:
+                resolver._urls.clear()
+                resolver._landings.clear()
+            runner.calls.clear()
+            q_after, _ = _resolve_tx_ticket(resolver, songmid, quality="master", exact=False)
+            assert q_after == "atmos_plus"
+            assert runner.calls == [("s1", "tx", "atmos_plus")]
+    finally:
+        server.close()

@@ -61,6 +61,7 @@ _LENGTH = re.compile(r"[0-9]{1,18}")
 _PRINTABLE = re.compile(r"[\x20-\x7e]{1,200}")
 # QQ hands FLAC out under these types.
 _FLAC_DISGUISES = ("audio/x-ogg", "application/octet-stream")
+_BAD_STREAM_STATUSES = frozenset((403, 404, 410))
 # Failures the source answered for. The runner going away mid-call blames nobody unless it looks
 # like the script's doing (RunnerError.suspect).
 _SOURCE_FAULTS = frozenset(("script_failed", "invalid_result", "timeout", "bad_address", "unplayable_format"))
@@ -366,15 +367,30 @@ _Request = collections.namedtuple("_Request", "platform info songmid quality exa
 _Resolved = collections.namedtuple("_Resolved", "url quality source_id source_name expires cached")
 _Cached = collections.namedtuple("_Cached", "url source_id expires")
 _Landing = collections.namedtuple("_Landing", "tier expires")
+_BadTier = collections.namedtuple("_BadTier", "expires")
 
 
 class _Ticket:
-    __slots__ = ("url", "expires", "flac")
+    __slots__ = ("url", "expires", "flac", "platform", "songmid", "tier", "source_id")
 
-    def __init__(self, url, expires):
+    def __init__(self, url, expires, platform="", songmid="", tier="", source_id=""):
         self.url, self.expires = url, expires
         # Whether the file starts with fLaC, once a stream has seen its first bytes.
         self.flac = None
+        self.platform = platform
+        self.songmid = songmid
+        self.tier = tier
+        self.source_id = source_id
+
+
+class _TierHealth:
+    """Bounded in-memory 403/404/410 streak and cooldown per (source, platform, tier)."""
+
+    __slots__ = ("streak", "cooldown_until")
+
+    def __init__(self):
+        self.streak = []
+        self.cooldown_until = 0.0
 
 
 class _Health:
@@ -520,6 +536,8 @@ class Resolver:
         self._urls = collections.OrderedDict()
         self._landings = collections.OrderedDict()
         self._tickets = collections.OrderedDict()
+        self._bad_song_tiers = collections.OrderedDict()
+        self._tier_health = collections.OrderedDict()
         self._health = {}
         self._streams = threading.BoundedSemaphore(MAX_STREAMS)
 
@@ -553,7 +571,13 @@ class Resolver:
         if transport == "direct":
             answer.update(url=found.url, expiresAt=int(found.expires))
         else:
-            ticket, expires = self._issue(found.url)
+            ticket, expires = self._issue(
+                found.url,
+                platform=request.platform,
+                songmid=request.songmid,
+                tier=found.quality,
+                source_id=found.source_id,
+            )
             answer.update(path=f"/api/source/stream/{ticket}", expiresAt=int(expires))
         return answer
 
@@ -616,6 +640,8 @@ class Resolver:
                 entry.url, headers, allow_private=self._allow_private, timeout=UPSTREAM_TIMEOUT,
             )
             if response.status in (200, 206, 416):
+                if response.status in (200, 206):
+                    self._tier_stream_succeeded(entry)
                 relayed = _relay_headers(response)
                 head = b""
                 disguised = relayed["Content-Type"].split(";", 1)[0].strip().lower() in _FLAC_DISGUISES
@@ -631,11 +657,13 @@ class Resolver:
                 stream = Stream(response.status, relayed, connection, response, head, host, self._streams.release)
                 return stream
             LOGGER.warning("SOURCE-STREAM failed host=%s status=%s", host, response.status)
-        except (lxnet.NetError, OSError, http.client.HTTPException) as error:
-            LOGGER.warning(
-                "SOURCE-STREAM failed host=%s error=%s", host,
-                error.code if isinstance(error, lxnet.NetError) else type(error).__name__,
+            self._evict_stream(
+                ticket, entry, status=response.status, bad_tier=response.status in _BAD_STREAM_STATUSES,
             )
+        except (lxnet.NetError, OSError, http.client.HTTPException) as error:
+            code = error.code if isinstance(error, lxnet.NetError) else type(error).__name__
+            LOGGER.warning("SOURCE-STREAM failed host=%s error=%s", host, code)
+            self._evict_stream(ticket, entry, status=code, bad_tier=False)
         finally:
             if stream is None:
                 if connection is not None:
@@ -827,7 +855,36 @@ class Resolver:
         entry = self._sources.get(cached.source_id)
         if entry is None or not entry["enabled"] or entry["dailyQuota"] <= 0:
             return None
+        if not request.exact:
+            source_tiers = _tiers(
+                request.quality, False, entry["platforms"].get(request.platform, ()), request.available,
+            )
+            if tier in source_tiers:
+                lower_tiers = source_tiers[source_tiers.index(tier) + 1:]
+            else:
+                lower_tiers = [item for item in source_tiers if QUALITIES.index(item) < QUALITIES.index(tier)]
+            if self._tier_skip_reason(cached.source_id, request.platform, request.songmid, tier, lower_tiers):
+                return None
         return _Resolved(cached.url, tier, cached.source_id, entry["displayName"], cached.expires, True)
+
+    def _attempt_tier(self, entry, request, tier, owner):
+        source_id = entry["id"]
+        taken = self.ledger.take_source(source_id, entry["dailyQuota"], enforce=not owner)
+        if taken is None:
+            return None, "exhausted", None, False
+        try:
+            url = self._runner.call(source_id, request.platform, tier, request.info)
+        except RunnerError as error:
+            if error.code in _NOT_CALLED:
+                self.ledger.untake_source(taken)
+                return None, "not_called", None, False
+            return None, "failed", error.code, error.code in _SOURCE_FAULTS or error.suspect
+        code = self._address_problem(url)
+        if code is None:
+            self._succeeded(source_id)
+            expires = self._store(request, tier, url, source_id)
+            return _Resolved(url, tier, source_id, entry["displayName"], expires, False), "ok", None, False
+        return None, "failed", code, True
 
     def _ask_sources(self, request, owner):
         """Each source in turn, each of its tiers from the preferred one down, until an address passes.
@@ -849,40 +906,58 @@ class Resolver:
         with self._lock:
             candidates.sort(key=lambda entry: self._rank(entry, used, now))
         called = exhausted = skipped = False
-        for entry in candidates:
+        skipped_bad_candidates = []
+        for candidate_idx, entry in enumerate(candidates):
             source_id = entry["id"]
             blamed = None
-            for tier in _tiers(request.quality, request.exact, entry["platforms"][request.platform], request.available):
-                taken = self.ledger.take_source(source_id, entry["dailyQuota"], enforce=not owner)
-                if taken is None:
+            tiers = _tiers(request.quality, request.exact, entry["platforms"][request.platform], request.available)
+            for index, tier in enumerate(tiers):
+                if not request.exact:
+                    reason = self._tier_skip_reason(
+                        source_id, request.platform, request.songmid, tier, tiers[index + 1:],
+                    )
+                    if reason == "bad":
+                        skipped_bad_candidates.append((QUALITIES.index(tier), candidate_idx, entry, tier))
+                        continue
+                    if reason == "cooldown":
+                        continue
+                resolved, status, code, blame = self._attempt_tier(entry, request, tier, owner)
+                if status == "ok":
+                    return resolved
+                if status == "exhausted":
                     exhausted = True
                     break
-                try:
-                    url = self._runner.call(source_id, request.platform, tier, request.info)
-                except RunnerError as error:
-                    if error.code in _NOT_CALLED:
-                        self.ledger.untake_source(taken)
-                        skipped = True
-                        break
-                    code, blame = error.code, error.code in _SOURCE_FAULTS or error.suspect
-                else:
-                    code = self._address_problem(url)
-                    if code is None:
-                        self._succeeded(source_id)
-                        expires = self._store(request, tier, url, source_id)
-                        return _Resolved(url, tier, source_id, entry["displayName"], expires, False)
-                    blame = True
+                if status == "not_called":
+                    skipped = True
+                    break
                 called = True
                 if blame:
                     blamed = code
             if blamed is not None:
                 self._failed(source_id, request.platform, blamed)
+        if not called and not exhausted and not skipped and skipped_bad_candidates:
+            _, _, fallback_entry, fallback_tier = min(
+                skipped_bad_candidates, key=lambda item: (item[0], item[1]),
+            )
+            resolved, status, code, blame = self._attempt_tier(fallback_entry, request, fallback_tier, owner)
+            if status == "ok":
+                return resolved
+            if status == "exhausted":
+                exhausted = True
+            elif status == "not_called":
+                skipped = True
+            else:
+                called = True
+                if blame:
+                    self._failed(fallback_entry["id"], request.platform, code)
         if called:
             raise ResolveError("resolve_failed", 502)
         if exhausted:
             raise ResolveError("sources_exhausted", 429)
         if skipped:
             raise ResolveError("runner_unavailable", 503)
+        if skipped_bad_candidates:
+            raise ResolveError("resolve_failed", 502)
         raise ResolveError("unsupported_quality", 404)
 
     def _rank(self, entry, used, now):
@@ -913,13 +988,104 @@ class Resolver:
             )
         return expires
 
-    def _issue(self, url):
+    def _issue(self, url, *, platform="", songmid="", tier="", source_id=""):
         ticket = secrets.token_urlsafe(32)
         now = self._clock()
         expires = now + TICKET_SECONDS
         with self._lock:
-            _put(self._tickets, ticket, _Ticket(url, expires), now, MAX_TICKETS)
+            _put(
+                self._tickets,
+                ticket,
+                _Ticket(url, expires, platform=platform, songmid=songmid, tier=tier, source_id=source_id),
+                now,
+                MAX_TICKETS,
+            )
         return ticket, expires
+
+    def _trim_tier_health(self, now):
+        stale = []
+        for key, health in self._tier_health.items():
+            health.streak = [moment for moment in health.streak if now - moment < FAILURE_WINDOW]
+            if health.cooldown_until <= now and not health.streak:
+                stale.append(key)
+        for key in stale:
+            del self._tier_health[key]
+        while len(self._tier_health) > CACHE_ENTRIES:
+            self._tier_health.popitem(last=False)
+
+    def _tier_stream_succeeded(self, entry):
+        if not (entry.source_id and entry.platform and entry.tier):
+            return
+        with self._lock:
+            self._tier_health.pop((entry.source_id, entry.platform, entry.tier), None)
+            if entry.songmid:
+                self._bad_song_tiers.pop((entry.source_id, entry.platform, entry.songmid, entry.tier), None)
+
+    def _evict_stream(self, ticket, entry, *, status, bad_tier):
+        now = self._clock()
+        cooled = False
+        with self._lock:
+            removed = self._tickets.pop(ticket, None)
+            if entry.platform and entry.songmid and entry.tier:
+                url_key = (entry.platform, entry.songmid, entry.tier)
+                cached = self._urls.get(url_key)
+                if cached is not None and cached.url == entry.url:
+                    del self._urls[url_key]
+                dead_landings = [
+                    key for key, landing in self._landings.items()
+                    if key[0] == entry.platform and key[1] == entry.songmid and landing.tier == entry.tier
+                ]
+                for key in dead_landings:
+                    del self._landings[key]
+            if bad_tier and entry.source_id and entry.platform and entry.songmid and entry.tier:
+                _put(
+                    self._bad_song_tiers,
+                    (entry.source_id, entry.platform, entry.songmid, entry.tier),
+                    _BadTier(now + CACHE_SECONDS),
+                    now,
+                    CACHE_ENTRIES,
+                )
+                if removed is not None and entry.tier != "128k":
+                    tier_key = (entry.source_id, entry.platform, entry.tier)
+                    health = self._tier_health.pop(tier_key, None) or _TierHealth()
+                    health.streak = [moment for moment in health.streak if now - moment < FAILURE_WINDOW] + [now]
+                    if len(health.streak) >= COOLDOWN_AFTER:
+                        health.streak = []
+                        health.cooldown_until = now + COOLDOWN_SECONDS
+                        cooled = True
+                    self._tier_health[tier_key] = health
+                    self._trim_tier_health(now)
+        source_label = entry.source_id or "-"
+        platform_label = entry.platform or "-"
+        tier_label = entry.tier or "-"
+        LOGGER.warning(
+            "SOURCE-STREAM-EVICT source=%s platform=%s tier=%s status=%s",
+            source_label, platform_label, tier_label, status,
+        )
+        if cooled:
+            LOGGER.warning(
+                "SOURCE-TIER-COOLDOWN source=%s platform=%s tier=%s minutes=%s",
+                source_label, platform_label, tier_label, COOLDOWN_SECONDS // 60,
+            )
+
+    def _tier_skip_reason_locked(self, source_id, platform, songmid, tier, lower_tiers, now):
+        if (source_id, platform, songmid, tier) in self._bad_song_tiers:
+            return "bad"
+        if tier != "128k":
+            health = self._tier_health.get((source_id, platform, tier))
+            if health is not None and health.cooldown_until > now and any(
+                (source_id, platform, songmid, lower) not in self._bad_song_tiers
+                for lower in lower_tiers
+            ):
+                return "cooldown"
+        return None
+
+    def _tier_skip_reason(self, source_id, platform, songmid, tier, lower_tiers):
+        now = self._clock()
+        with self._lock:
+            _trim(self._bad_song_tiers, now, CACHE_ENTRIES)
+            self._trim_tier_health(now)
+            return self._tier_skip_reason_locked(source_id, platform, songmid, tier, lower_tiers, now)
 
     def _succeeded(self, source_id):
         with self._lock:
